@@ -1,0 +1,550 @@
+"""
+Sistema Integrado de Gestión de Pagos (SIGP)
+Módulo: Análisis Predictivo de Riesgo de Pago
+
+Este módulo implementa algoritmos de Machine Learning para predecir
+el riesgo de impago de pacientes basado en datos históricos y en tiempo real.
+"""
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from enum import Enum
+from typing import Dict, List, Optional, Tuple
+import logging
+import numpy as np
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.preprocessing import StandardScaler
+import joblib
+
+
+# ============================================================================
+# DOMAIN MODELS
+# ============================================================================
+
+class RiskLevel(Enum):
+    """Niveles de riesgo de impago."""
+    LOW = "low"
+    MEDIUM = "medium" 
+    HIGH = "high"
+    CRITICAL = "critical"
+
+
+class PaymentStatus(Enum):
+    """Estados de pago históricos."""
+    PAID_ON_TIME = "paid_on_time"
+    PAID_LATE = "paid_late"
+    PARTIAL_PAYMENT = "partial_payment"
+    DEFAULTED = "defaulted"
+
+
+@dataclass
+class PatientFinancialData:
+    """Datos financieros del paciente para análisis de riesgo."""
+    patient_id: str
+    current_balance: float
+    payment_history: List[PaymentStatus]
+    average_payment_days: int
+    insurance_coverage_percentage: float
+    estimated_out_of_pocket: float
+    previous_defaults: int
+    credit_score: Optional[int] = None
+    employment_status: Optional[str] = None
+    income_bracket: Optional[str] = None
+
+
+@dataclass
+class ClinicalData:
+    """Datos clínicos relevantes para predicción de riesgo."""
+    service_type: str
+    service_cost: float
+    urgency_level: str
+    chronic_condition: bool
+    frequency_of_visits: int
+
+
+@dataclass
+class RiskPrediction:
+    """Resultado de predicción de riesgo."""
+    patient_id: str
+    risk_level: RiskLevel
+    probability_score: float
+    contributing_factors: List[str]
+    recommended_actions: List[str]
+    prediction_date: datetime
+    confidence_score: float
+
+
+# ============================================================================
+# FEATURE ENGINEERING
+# ============================================================================
+
+class FeatureExtractor:
+    """Extrae y transforma características para el modelo ML."""
+    
+    def __init__(self):
+        self._scaler = StandardScaler()
+        self._is_fitted = False
+    
+    def extract_features(self, 
+                        financial_data: PatientFinancialData,
+                        clinical_data: ClinicalData) -> np.ndarray:
+        """
+        Extrae características numéricas de los datos del paciente.
+        
+        Returns:
+            Array de características normalizadas.
+        """
+        features = []
+        
+        # Características financieras
+        features.extend([
+            financial_data.current_balance,
+            financial_data.average_payment_days,
+            financial_data.insurance_coverage_percentage,
+            financial_data.estimated_out_of_pocket,
+            financial_data.previous_defaults,
+            self._encode_payment_history(financial_data.payment_history),
+            financial_data.credit_score or 650,  # Valor por defecto
+        ])
+        
+        # Características clínicas
+        features.extend([
+            clinical_data.service_cost,
+            self._encode_service_type(clinical_data.service_type),
+            self._encode_urgency(clinical_data.urgency_level),
+            int(clinical_data.chronic_condition),
+            clinical_data.frequency_of_visits,
+        ])
+        
+        # Características derivadas
+        payment_to_income_ratio = self._calculate_payment_ratio(
+            financial_data.estimated_out_of_pocket,
+            financial_data.income_bracket
+        )
+        features.append(payment_to_income_ratio)
+        
+        feature_array = np.array(features).reshape(1, -1)
+        
+        if self._is_fitted:
+            return self._scaler.transform(feature_array)
+        else:
+            return self._scaler.fit_transform(feature_array)
+    
+    def _encode_payment_history(self, history: List[PaymentStatus]) -> float:
+        """Codifica historial de pagos como score numérico."""
+        if not history:
+            return 0.5  # Neutral para pacientes nuevos
+        
+        weights = {
+            PaymentStatus.PAID_ON_TIME: 1.0,
+            PaymentStatus.PAID_LATE: 0.6,
+            PaymentStatus.PARTIAL_PAYMENT: 0.4,
+            PaymentStatus.DEFAULTED: 0.0
+        }
+        
+        return sum(weights[status] for status in history) / len(history)
+    
+    def _encode_service_type(self, service_type: str) -> float:
+        """Codifica tipo de servicio médico."""
+        encoding_map = {
+            "emergency": 1.0,
+            "surgery": 0.8,
+            "specialist": 0.6,
+            "routine": 0.4,
+            "preventive": 0.2
+        }
+        return encoding_map.get(service_type.lower(), 0.5)
+    
+    def _encode_urgency(self, urgency: str) -> float:
+        """Codifica nivel de urgencia."""
+        encoding_map = {
+            "critical": 1.0,
+            "high": 0.75,
+            "medium": 0.5,
+            "low": 0.25
+        }
+        return encoding_map.get(urgency.lower(), 0.5)
+    
+    def _calculate_payment_ratio(self, payment: float, income_bracket: Optional[str]) -> float:
+        """Calcula ratio de pago vs ingresos estimados."""
+        income_estimates = {
+            "low": 30000,
+            "medium": 60000,
+            "high": 100000
+        }
+        
+        estimated_income = income_estimates.get(income_bracket or "medium", 60000)
+        return min(payment / (estimated_income / 12), 1.0)  # Máximo 100%
+
+
+# ============================================================================
+# PREDICTION SERVICE
+# ============================================================================
+
+class RiskPredictor(ABC):
+    """Interfaz abstracta para predictores de riesgo."""
+    
+    @abstractmethod
+    def predict_risk(self,
+                    financial_data: PatientFinancialData,
+                    clinical_data: ClinicalData) -> RiskPrediction:
+        """Predice el riesgo de impago para un paciente."""
+        pass
+
+
+class MLRiskPredictor(RiskPredictor):
+    """Predictor de riesgo usando Machine Learning."""
+    
+    def __init__(self, model_path: Optional[str] = None):
+        self._model = self._load_or_create_model(model_path)
+        self._feature_extractor = FeatureExtractor()
+        self._logger = logging.getLogger(__name__)
+        
+    def _load_or_create_model(self, model_path: Optional[str]) -> RandomForestClassifier:
+        """Carga modelo existente o crea uno nuevo."""
+        if model_path:
+            try:
+                return joblib.load(model_path)
+            except FileNotFoundError:
+                self._logger.warning(f"Modelo no encontrado en {model_path}. Creando nuevo modelo.")
+        
+        # Configuración optimizada para predicción de riesgo médico
+        return RandomForestClassifier(
+            n_estimators=100,
+            max_depth=10,
+            min_samples_split=5,
+            min_samples_leaf=2,
+            random_state=42,
+            class_weight='balanced'  # Maneja desbalance de clases
+        )
+    
+    def predict_risk(self,
+                    financial_data: PatientFinancialData,
+                    clinical_data: ClinicalData) -> RiskPrediction:
+        """
+        Predice riesgo de impago usando modelo ML.
+        
+        Args:
+            financial_data: Datos financieros del paciente
+            clinical_data: Datos clínicos del servicio
+            
+        Returns:
+            Predicción de riesgo con recomendaciones
+        """
+        try:
+            # Extraer características
+            features = self._feature_extractor.extract_features(
+                financial_data, clinical_data
+            )
+            
+            # Realizar predicción
+            risk_probabilities = self._model.predict_proba(features)[0]
+            risk_class = self._model.predict(features)[0]
+            
+            # Convertir a nivel de riesgo
+            risk_level = self._map_class_to_risk_level(risk_class)
+            probability_score = max(risk_probabilities)
+            
+            # Identificar factores contribuyentes
+            contributing_factors = self._identify_risk_factors(
+                features, financial_data, clinical_data
+            )
+            
+            # Generar recomendaciones
+            recommendations = self._generate_recommendations(
+                risk_level, contributing_factors
+            )
+            
+            return RiskPrediction(
+                patient_id=financial_data.patient_id,
+                risk_level=risk_level,
+                probability_score=probability_score,
+                contributing_factors=contributing_factors,
+                recommended_actions=recommendations,
+                prediction_date=datetime.now(),
+                confidence_score=self._calculate_confidence(risk_probabilities)
+            )
+            
+        except Exception as e:
+            self._logger.error(f"Error en predicción para paciente {financial_data.patient_id}: {e}")
+            return self._create_fallback_prediction(financial_data)
+    
+    def _map_class_to_risk_level(self, risk_class: int) -> RiskLevel:
+        """Mapea clase ML a nivel de riesgo."""
+        mapping = {
+            0: RiskLevel.LOW,
+            1: RiskLevel.MEDIUM,
+            2: RiskLevel.HIGH,
+            3: RiskLevel.CRITICAL
+        }
+        return mapping.get(risk_class, RiskLevel.MEDIUM)
+    
+    def _identify_risk_factors(self,
+                             features: np.ndarray,
+                             financial_data: PatientFinancialData,
+                             clinical_data: ClinicalData) -> List[str]:
+        """Identifica factores que contribuyen al riesgo."""
+        factors = []
+        
+        # Análisis de factores financieros
+        if financial_data.previous_defaults > 0:
+            factors.append(f"Historial de {financial_data.previous_defaults} impagos previos")
+        
+        if financial_data.average_payment_days > 30:
+            factors.append(f"Promedio de {financial_data.average_payment_days} días para pagar")
+        
+        if financial_data.current_balance > 1000:
+            factors.append(f"Balance pendiente alto: ${financial_data.current_balance:,.2f}")
+        
+        if financial_data.insurance_coverage_percentage < 0.7:
+            factors.append(f"Baja cobertura de seguro: {financial_data.insurance_coverage_percentage*100:.1f}%")
+        
+        # Análisis de factores clínicos
+        if clinical_data.service_cost > 5000:
+            factors.append(f"Alto costo del servicio: ${clinical_data.service_cost:,.2f}")
+        
+        if clinical_data.urgency_level.lower() == "critical":
+            factors.append("Servicio de emergencia crítica")
+        
+        return factors or ["Perfil de riesgo estándar"]
+    
+    def _generate_recommendations(self,
+                                risk_level: RiskLevel,
+                                factors: List[str]) -> List[str]:
+        """Genera recomendaciones basadas en el nivel de riesgo."""
+        base_recommendations = {
+            RiskLevel.LOW: [
+                "Enviar recordatorio estándar 7 días antes del vencimiento",
+                "Ofrecer descuento por pago anticipado"
+            ],
+            RiskLevel.MEDIUM: [
+                "Contactar al paciente para confirmar información de facturación",
+                "Ofrecer plan de pagos en 3 cuotas",
+                "Enviar recordatorios cada 3 días"
+            ],
+            RiskLevel.HIGH: [
+                "Contacto telefónico inmediato con departamento financiero",
+                "Ofrecer plan de pagos extendido (6-12 meses)",
+                "Considerar descuento por dificultades financieras",
+                "Verificar información de seguro actualizada"
+            ],
+            RiskLevel.CRITICAL: [
+                "Intervención inmediata del equipo de cobranzas",
+                "Evaluación para programa de asistencia financiera",
+                "Plan de pagos personalizado con supervisor",
+                "Considerar servicios de consejería financiera",
+                "Documentar situación especial en el expediente"
+            ]
+        }
+        
+        return base_recommendations.get(risk_level, [])
+    
+    def _calculate_confidence(self, probabilities: np.ndarray) -> float:
+        """Calcula score de confianza basado en distribución de probabilidades."""
+        # Confianza alta cuando hay una clase dominante
+        max_prob = max(probabilities)
+        entropy = -sum(p * np.log2(p + 1e-10) for p in probabilities if p > 0)
+        max_entropy = np.log2(len(probabilities))
+        
+        # Normalizar entropía (0 = máxima confianza, 1 = mínima confianza)
+        normalized_entropy = entropy / max_entropy
+        confidence = max_prob * (1 - normalized_entropy)
+        
+        return min(confidence, 1.0)
+    
+    def _create_fallback_prediction(self, financial_data: PatientFinancialData) -> RiskPrediction:
+        """Crea predicción de respaldo en caso de error."""
+        return RiskPrediction(
+            patient_id=financial_data.patient_id,
+            risk_level=RiskLevel.MEDIUM,
+            probability_score=0.5,
+            contributing_factors=["Error en análisis - usando evaluación por defecto"],
+            recommended_actions=["Revisar datos del paciente manualmente"],
+            prediction_date=datetime.now(),
+            confidence_score=0.0
+        )
+
+
+# ============================================================================
+# RISK ANALYSIS SERVICE
+# ============================================================================
+
+class RiskAnalysisService:
+    """Servicio principal para análisis de riesgo de pagos."""
+    
+    def __init__(self, predictor: RiskPredictor):
+        self._predictor = predictor
+        self._cache: Dict[str, RiskPrediction] = {}
+        self._logger = logging.getLogger(__name__)
+    
+    def analyze_payment_risk(self,
+                           financial_data: PatientFinancialData,
+                           clinical_data: ClinicalData,
+                           use_cache: bool = True) -> RiskPrediction:
+        """
+        Analiza riesgo de pago para un paciente.
+        
+        Args:
+            financial_data: Datos financieros del paciente
+            clinical_data: Datos del servicio médico
+            use_cache: Si usar caché para predicciones recientes
+            
+        Returns:
+            Predicción de riesgo completa
+        """
+        cache_key = f"{financial_data.patient_id}_{hash(str(financial_data))}"
+        
+        # Verificar caché si está habilitado
+        if use_cache and cache_key in self._cache:
+            cached_prediction = self._cache[cache_key]
+            if self._is_prediction_fresh(cached_prediction):
+                self._logger.info(f"Usando predicción en caché para {financial_data.patient_id}")
+                return cached_prediction
+        
+        # Generar nueva predicción
+        self._logger.info(f"Generando nueva predicción de riesgo para {financial_data.patient_id}")
+        prediction = self._predictor.predict_risk(financial_data, clinical_data)
+        
+        # Actualizar caché
+        self._cache[cache_key] = prediction
+        
+        # Limpiar caché antiguo
+        self._cleanup_cache()
+        
+        return prediction
+    
+    def batch_analyze_risks(self,
+                           patient_data_list: List[Tuple[PatientFinancialData, ClinicalData]]) -> List[RiskPrediction]:
+        """
+        Analiza riesgo para múltiples pacientes en lote.
+        
+        Args:
+            patient_data_list: Lista de tuplas (datos_financieros, datos_clínicos)
+            
+        Returns:
+            Lista de predicciones de riesgo
+        """
+        predictions = []
+        
+        for financial_data, clinical_data in patient_data_list:
+            try:
+                prediction = self.analyze_payment_risk(
+                    financial_data, clinical_data, use_cache=False
+                )
+                predictions.append(prediction)
+            except Exception as e:
+                self._logger.error(f"Error procesando paciente {financial_data.patient_id}: {e}")
+                # Continuar con siguiente paciente
+                continue
+        
+        return predictions
+    
+    def get_high_risk_patients(self,
+                             predictions: List[RiskPrediction],
+                             risk_threshold: RiskLevel = RiskLevel.HIGH) -> List[RiskPrediction]:
+        """
+        Filtra pacientes con riesgo alto o crítico.
+        
+        Args:
+            predictions: Lista de predicciones
+            risk_threshold: Nivel mínimo de riesgo para filtrar
+            
+        Returns:
+            Lista de pacientes de alto riesgo ordenada por probabilidad
+        """
+        risk_order = {
+            RiskLevel.LOW: 1,
+            RiskLevel.MEDIUM: 2,
+            RiskLevel.HIGH: 3,
+            RiskLevel.CRITICAL: 4
+        }
+        
+        threshold_value = risk_order[risk_threshold]
+        
+        high_risk_patients = [
+            p for p in predictions
+            if risk_order[p.risk_level] >= threshold_value
+        ]
+        
+        # Ordenar por probabilidad descendente
+        return sorted(
+            high_risk_patients,
+            key=lambda p: p.probability_score,
+            reverse=True
+        )
+    
+    def _is_prediction_fresh(self, prediction: RiskPrediction, hours: int = 24) -> bool:
+        """Verifica si una predicción sigue siendo válida."""
+        age = datetime.now() - prediction.prediction_date
+        return age < timedelta(hours=hours)
+    
+    def _cleanup_cache(self, max_entries: int = 1000):
+        """Limpia entradas antiguas del caché."""
+        if len(self._cache) > max_entries:
+            # Mantener solo las predicciones más recientes
+            sorted_items = sorted(
+                self._cache.items(),
+                key=lambda x: x[1].prediction_date,
+                reverse=True
+            )
+            self._cache = dict(sorted_items[:max_entries])
+
+
+# ============================================================================
+# EXAMPLE USAGE
+# ============================================================================
+
+def main():
+    """Ejemplo de uso del módulo de análisis predictivo de riesgo."""
+    
+    # Configurar logging
+    logging.basicConfig(level=logging.INFO)
+    
+    # Crear datos de ejemplo
+    financial_data = PatientFinancialData(
+        patient_id="PAT_12345",
+        current_balance=2500.0,
+        payment_history=[PaymentStatus.PAID_LATE, PaymentStatus.PAID_ON_TIME],
+        average_payment_days=45,
+        insurance_coverage_percentage=0.8,
+        estimated_out_of_pocket=1200.0,
+        previous_defaults=1,
+        credit_score=650,
+        employment_status="employed",
+        income_bracket="medium"
+    )
+    
+    clinical_data = ClinicalData(
+        service_type="surgery",
+        service_cost=8000.0,
+        urgency_level="high",
+        chronic_condition=True,
+        frequency_of_visits=3
+    )
+    
+    # Crear servicio de análisis
+    predictor = MLRiskPredictor()
+    risk_service = RiskAnalysisService(predictor)
+    
+    # Realizar predicción
+    prediction = risk_service.analyze_payment_risk(financial_data, clinical_data)
+    
+    # Mostrar resultados
+    print(f"\n=== ANÁLISIS DE RIESGO DE PAGO ===")
+    print(f"Paciente: {prediction.patient_id}")
+    print(f"Nivel de Riesgo: {prediction.risk_level.value.upper()}")
+    print(f"Probabilidad: {prediction.probability_score:.2%}")
+    print(f"Confianza: {prediction.confidence_score:.2%}")
+    
+    print(f"\nFactores Contribuyentes:")
+    for factor in prediction.contributing_factors:
+        print(f"• {factor}")
+    
+    print(f"\nAcciones Recomendadas:")
+    for action in prediction.recommended_actions:
+        print(f"• {action}")
+
+
+if __name__ == "__main__":
+    main()
